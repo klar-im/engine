@@ -33,6 +33,9 @@ health_enabled = true
 health_listen = "127.0.0.1:8892"
 
 event_store_path = "/var/lib/klar/events.sqlite3"
+# Stalwart hands the milter our users' submissions too (mta-milter.json), and
+# they are recorded, not classified (TASK-509).
+record_submissions = true
 
 log_level = "info"
 log_json = true

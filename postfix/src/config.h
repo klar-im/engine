@@ -94,6 +94,13 @@ struct Config {
     // and a no-op (main.cpp warns) unless the build carries the closed lookup
     // (lookup_corrections in model_runtime.h, cmake/closed.cmake).
     bool correction_memory = false;
+    // Record what this server's users send (TASK-509): an authenticated
+    // submission ({auth_authen} at MAIL FROM) writes its Message-ID and
+    // recipients to the event store and is not classified, stamped or refused.
+    // The MTA must hand outbound mail to the milter for this to see any. Off by
+    // default: it stops the milter scoring (and in reject mode refusing) a
+    // deployment's outbound mail, which an operator must choose.
+    bool record_submissions = false;
 
     // Per-domain overrides
     std::vector<DomainPolicy> domain_policies;

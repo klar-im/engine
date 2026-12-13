@@ -126,7 +126,7 @@ reloads settings once if anything changed:
 
 | Object | What it sets | Fragment |
 |---|---|---|
-| `MtaMilter` | klar-milterd at `--milter-host:--milter-port`, DATA stage, `enable = is_empty(authenticated_as)` (inbound only, never your users' own submissions), `tempFailOnError false` (a milter outage delivers unclassified; it never defers mail) | `config/mta-milter.json` |
+| `MtaMilter` | klar-milterd at `--milter-host:--milter-port`, DATA stage, `enable = true` (inbound and your users' own submissions; the milter records a submission and never classifies it, `record_submissions` in `klar-milterd.toml`), `tempFailOnError false` (a milter outage delivers unclassified; it never defers mail) | `config/mta-milter.json` |
 | `SenderAuth` | `dmarcVerify = strict` on port 25: a message failing DMARC under a `p=reject` policy is refused at SMTP time. Stalwart keeps verifying; only its *filing* stops | `config/sender-auth.json` |
 | `SieveUserScript` | the global user script `klar` (the filing rules, `sieve/klar.sieve`) | |
 | `MtaStageData` | `enableSpamFilter = false`: the built-in filter no longer runs, so `X-Spam-Result` disappears. An `X-Spam-Status: No` still appears on every message: ingest writes it from a per-recipient flag that nothing sets any more (`crates/email/src/message/ingest.rs`, under the global `spam-filter.enable`). Informational; it is not the classifier | `config/stage-data.json` |
@@ -175,7 +175,12 @@ the global script only saves everyone from doing that.
 
 Rules are updated by re-running `apply.py` after editing `sieve/klar.sieve`;
 the per-account include never changes. The spam label wins: a message labelled
-spam goes to Junk even when its class is marketing. `fileinto :specialuse
+spam goes to Junk even when its class is marketing. Candidate mail from an
+applicant-tracking system (an interview invitation, an application receipt)
+stays in the Inbox whatever its class: the script recognises the ATS's own
+header (`X-Ashby-Stage`, `X-Lever-Msgid`) or its candidate-mail host (Ashby,
+Lever, Greenhouse, Teamtailor, Workable, Workday), and only on a message with
+no `List-Unsubscribe`. `fileinto :specialuse
 "junk"` finds the Junk folder whatever it is called ("Junk Mail", "Spam");
 note the spelling: Stalwart matches the bare role name, and RFC 8579's
 `"\Junk"` fails the lookup silently and creates a second folder.

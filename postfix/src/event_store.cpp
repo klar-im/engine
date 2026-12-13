@@ -103,6 +103,21 @@ CREATE INDEX IF NOT EXISTS idx_feedback_ts       ON feedback(ts);
 -- and SQLite uses an index only under the comparison's own collation: a
 -- BINARY index here is a full scan of feedback on every message.
 CREATE INDEX IF NOT EXISTS idx_feedback_reporter ON feedback(reporter COLLATE NOCASE);
+-- What this server sent (TASK-509). New tables, so IF NOT EXISTS on every open
+-- is the whole migration: no version, and an old build simply never reads them.
+CREATE TABLE IF NOT EXISTS sent_message_ids (
+    message_id TEXT PRIMARY KEY,
+    sent_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_sent_message_ids_sent_at ON sent_message_ids(sent_at);
+CREATE TABLE IF NOT EXISTS sent_recipients (
+    sender  TEXT    NOT NULL,
+    rcpt    TEXT    NOT NULL,
+    count   INTEGER NOT NULL,
+    last_at TEXT    NOT NULL,
+    PRIMARY KEY (sender, rcpt)
+);
+CREATE INDEX IF NOT EXISTS idx_sent_recipients_last_at ON sent_recipients(last_at);
 )SQL";
 
     char* err_msg = nullptr;
@@ -320,6 +335,70 @@ VALUES (?1, ?2, ?3, ?4, ?5);
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE;
+}
+
+// A year: long enough that a reply to last spring's mail still matches, short
+// enough that the tables stay a year of one server's outbound mail.
+static constexpr int kSentRetentionDays = 365;
+
+bool EventStore::record_sent(const std::string& message_id, const std::vector<std::string>& senders,
+                             const std::vector<std::string>& rcpts, const std::string& ts) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return false;
+    if (sqlite3_exec(db_, "BEGIN IMMEDIATE;", nullptr, nullptr, nullptr) != SQLITE_OK) return false;
+    bool ok = true;
+    auto run = [&](const char* sql, const std::vector<std::string>& args) {
+        sqlite3_stmt* stmt = nullptr;
+        if (sqlite3_prepare_v2(db_, sql, -1, &stmt, nullptr) != SQLITE_OK) { ok = false; return; }
+        for (size_t i = 0; i < args.size(); ++i) {
+            sqlite3_bind_text(stmt, static_cast<int>(i + 1), args[i].c_str(), -1, SQLITE_TRANSIENT);
+        }
+        if (sqlite3_step(stmt) != SQLITE_DONE) ok = false;
+        sqlite3_finalize(stmt);
+    };
+    if (!message_id.empty()) {
+        run("INSERT OR IGNORE INTO sent_message_ids (message_id, sent_at) VALUES (?1, ?2);",
+            {message_id, ts});
+    }
+    for (const auto& sender : senders) {
+        for (const auto& rcpt : rcpts) {
+            if (rcpt.empty() || sender.empty()) continue;
+            run("INSERT INTO sent_recipients (sender, rcpt, count, last_at) VALUES (?1, ?2, 1, ?3) "
+                "ON CONFLICT(sender, rcpt) DO UPDATE SET count = count + 1, last_at = ?3;",
+                {sender, rcpt, ts});
+        }
+    }
+    const std::string cutoff = "strftime('%Y-%m-%dT%H:%M:%S', 'now', '-" +
+                               std::to_string(kSentRetentionDays) + " days')";
+    run(("DELETE FROM sent_message_ids WHERE sent_at < " + cutoff + ";").c_str(), {});
+    run(("DELETE FROM sent_recipients WHERE last_at < " + cutoff + ";").c_str(), {});
+    sqlite3_exec(db_, ok ? "COMMIT;" : "ROLLBACK;", nullptr, nullptr, nullptr);
+    return ok;
+}
+
+bool EventStore::has_sent_message_id(const std::string& message_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_ || message_id.empty()) return false;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT 1 FROM sent_message_ids WHERE message_id = ?1;",
+                           -1, &stmt, nullptr) != SQLITE_OK) return false;
+    sqlite3_bind_text(stmt, 1, message_id.c_str(), -1, SQLITE_TRANSIENT);
+    const bool found = sqlite3_step(stmt) == SQLITE_ROW;
+    sqlite3_finalize(stmt);
+    return found;
+}
+
+int EventStore::sent_count(const std::string& sender, const std::string& rcpt) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!db_) return 0;
+    sqlite3_stmt* stmt = nullptr;
+    if (sqlite3_prepare_v2(db_, "SELECT count FROM sent_recipients WHERE sender = ?1 AND rcpt = ?2;",
+                           -1, &stmt, nullptr) != SQLITE_OK) return 0;
+    sqlite3_bind_text(stmt, 1, sender.c_str(), -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, rcpt.c_str(), -1, SQLITE_TRANSIENT);
+    const int n = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : 0;
+    sqlite3_finalize(stmt);
+    return n;
 }
 
 void EventStore::close() {

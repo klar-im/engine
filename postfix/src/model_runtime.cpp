@@ -87,7 +87,8 @@ ClassifyResult ModelRuntime::classify_rfc822(const std::string& raw_email,
                                               bool connect_ip_blocked,
                                               bool header_ip_blocked,
                                               spam_engine_profile_t profile,
-                                              CorrectionMemory corrections) {
+                                              CorrectionMemory corrections,
+                                              SentHistory sent) {
     std::lock_guard<std::mutex> lock(mutex_);
     ClassifyResult cr;
 
@@ -101,9 +102,11 @@ ClassifyResult ModelRuntime::classify_rfc822(const std::string& raw_email,
     // the configured profile, the same one policy.cpp thresholds the adjusted
     // side with, so the flip marks and condemn_offset_fired describe the gate
     // the label uses. The engine applies the artifact's calibration knot itself.
-    // The milter has no Message-ID DB or sender history, so those counts stay
-    // zero; what it does have is the two transport facts no parse can produce
-    // (TASK-113/387): who actually connected, resolved against DROP from an
+    // What this server sent (TASK-509, sent_history.h): a reply naming one of
+    // our Message-IDs, and how often the recipient wrote to this From address
+    // (already gated on the receiver's dmarc=pass). Beside them the two
+    // transport facts no parse can produce (TASK-113/387): who actually
+    // connected, resolved against DROP from an
     // address it OBSERVED (condemn-capable only because of that provenance), and
     // the same hit on an origin behind a trusted relay.
     spam_engine_caller_state_t caller{};
@@ -112,6 +115,9 @@ ClassifyResult ModelRuntime::classify_rfc822(const std::string& raw_email,
     caller.header_ip_blocked = header_ip_blocked ? 1 : 0;
     caller.corrected_sender = corrections.sender;
     caller.corrected_domain = corrections.domain;
+    caller.phase2_match = sent.phase2_match;
+    caller.replied_to_own_sent = sent.replied_to_own_sent;
+    caller.exact_send_count = sent.exact_send_count;
     spam_engine_full_result_t full{};
     spam_engine_status_t st = spam_engine_classify_full(
         handle_,

@@ -3710,6 +3710,53 @@ void test_reply_to_our_own_mail_vetoes_impersonation() {
       "a vetoed impersonation claim carries no condemn authority");
 }
 
+// The same reply as the milter now sees it (TASK-509). A user-reported
+// two-line reply to a user's own mail, its gen3-v6 scores read once through
+// klar-policy-cli on 2026-10-27 (marketing 0.125375, regular 0.834748, spam
+// 0.039877), with the display-impersonation flag that junked it server-side
+// on 2026-09-17: since TASK-510 that surname no longer raises it, but the next
+// namesake's might, and the server's rescue must not depend on the brand list.
+// Caller state as the milter builds it: an In-Reply-To naming a Message-ID it
+// recorded (phase2_match = replied_to_own_sent = 1), on Stalwart where the
+// milter sees no Authentication-Results (dmarc_pass = 0), and on Postfix with
+// OpenDMARC ahead of it (dmarc_pass = 1).
+void test_milter_reply_to_our_own_mail() {
+  struct Ctx { int sent; int dmarc_pass; };
+  auto const decide = [](Ctx c) {
+    spam_engine_decision_input_t in{};
+    in.scores = {0.125375F, 0.834748F, 0.039877F};
+    in.ml_label = "regular";
+    in.ml_confidence = 0.834748;
+    in.display_impersonation = 1;
+    in.has_in_reply_to = 1;
+    in.references_count = 1;
+    in.phase2_match = c.sent;
+    in.replied_to_own_sent = c.sent;
+    in.dmarc_pass = c.dmarc_pass;
+    in.profile = SPAM_ENGINE_PROFILE_STANDARD;
+    spam_engine_decision_result_t out{};
+    spam_engine_decide(&in, &out);
+    return out;
+  };
+  // 0.78 with no sent history: the number the milter junked him at under its
+  // old 0.50 gate (TASK-510 moved the gate; this pins the evidence instead).
+  const double none = decide({0, 0}).adjusted_spam_side;
+  test_support::check(std::abs(none - 0.78) < 0.01,
+      "no sent history: adjusted 0.78, the 2026-09-17 reading");
+  // Stalwart: the Message-ID route needs no authentication, thread_history
+  // takes 0.30 off, and the reply sits under even the milter's old gate.
+  const double stalwart = decide({1, 0}).adjusted_spam_side;
+  test_support::check(std::abs(stalwart - 0.48) < 0.01 && stalwart < 0.50,
+      "on Stalwart (dmarc_pass 0) a Message-ID we sent brings it to 0.48");
+  // Postfix with OpenDMARC: the verified reply vetoes the impersonation claim.
+  const auto postfix = decide({1, 1});
+  test_support::check(postfix.adjusted_spam_side < 0.05 && postfix.condemn_offset_fired == 0,
+      "on Postfix (dmarc_pass 1) the claim is vetoed outright, no condemn authority");
+  // dmarc=pass alone, with no Message-ID we sent, rescues nothing.
+  test_support::check(std::abs(decide({0, 1}).adjusted_spam_side - none) < 1e-9,
+      "dmarc=pass without our Message-ID changes nothing");
+}
+
 // TASK-547: a recipient's own Junk corrections, net per exact From address and
 // per domain, folded as bounded offsets. Every row is model-free.
 void test_correction_memory_is_bounded() {
@@ -3967,6 +4014,17 @@ void test_brand_auth_exoneration_truth_table() {
       {"La Poste", "noreply@notif-moncompte-laposte.info", "mx; dkim=fail header.d=notif-moncompte-laposte.info; dmarc=fail", 1, "published La Poste notification domain + fail -> fire"},
       {"Colissimo", "noreply@notif-colissimo-laposte.info", "mx; dkim=pass header.d=notif-colissimo-laposte.info; dmarc=pass", 0, "published Colissimo notification domain + pass -> exonerate"},
       {"Identite Numerique La Poste", "noreply@notif-lidentitenumerique-laposte.info", "mx; dkim=pass header.d=notif-lidentitenumerique-laposte.info; dmarc=pass", 0, "published Identite Numerique domain + pass -> exonerate"},
+      // Teamtailor sends each employer's candidate mail from <employer>.teamtailor-mail.com
+      // (TASK-562): a listed sending host, so the Sender combosquat check does not read the
+      // platform's own host as its look-alike, with or without an AR (behind Stalwart there
+      // is none). A brand+word domain not on the list still fires, and so does a forged one,
+      // and the exemption is the list's alone: a canonical combosquat-shaped domain with no
+      // AR keeps the condemn it had (/code-review on #1143).
+      {"Jane Doe, Example", "jane.doe@employer.teamtailor-mail.com", nullptr, 0, "Teamtailor's own candidate-mail host + NO AR -> not a combosquat"},
+      {"Jane Doe, Example", "jane.doe@employer.teamtailor-mail.com", "mx; dkim=pass header.d=teamtailor-mail.com; dmarc=pass", 0, "Teamtailor's own candidate-mail host + pass -> not a combosquat"},
+      {"Teamtailor", "jobs@employer.teamtailor-mail.com", "mx; dkim=fail header.d=teamtailor-mail.com; dmarc=fail", 1, "Teamtailor claim from its host + dmarc=FAIL -> fire"},
+      {"Jane Doe, Example", "jane.doe@teamtailor-careers.example", nullptr, 1, "brand + word on an unlisted domain -> still a combosquat"},
+      {"Jane", "jane@notif-moncompte-laposte.info", nullptr, 1, "canonical combosquat-shaped domain, not a sending host, NO AR -> look-alike condemn unchanged"},
   };
   for (const Case& c : cases) {
     std::string eml = std::string("From: ") + c.display + " <" + c.from + ">\r\n";
@@ -5430,6 +5488,56 @@ void test_decision_ml_label_matches_engine_decision() {
         "the decision label, not the argmax, sets train_ml on a spam-ward condemn (C5)");
 }
 
+// TASK-337 AC #5 and #6: a brand's real mail that the brand rules condemned,
+// and the lures beside each that must still condemn. `fires` builds the From,
+// and an edge result that is an aligned pass, or a failed DMARC with the
+// signature from somewhere else.
+void test_cobrand_card_and_own_brand_domain() {
+  const auto fires = [](const std::string& display, const std::string& address, bool aligned) {
+    const std::string domain = address.substr(address.find('@') + 1);
+    const std::string ar = aligned
+        ? "Authentication-Results: mx.example.net; dkim=pass header.d=" + domain +
+              "; dmarc=pass header.from=" + domain + "\r\n"
+        : "Authentication-Results: mx.example.net; dkim=pass header.d=mailer.example;"
+              " dmarc=fail header.from=" + domain + "\r\n";
+    const std::string raw = "From: \"" + display + "\" <" + address + ">\r\n" + ar +
+                            "Subject: News\r\n\r\nHello.\r\n";
+    spam_engine_auth_features_t f{};
+    spam_engine_extract_auth_features(raw.data(), raw.size(), &f);
+    return f.display_impersonation;
+  };
+
+  // AC #5. The co-branded card from its issuer, the user report's shape.
+  test_support::check(
+      fires("Target Circle Mastercard", "cards@targetcredit.tdbank.com", true) == 0,
+      "a card network after the card's name, from its issuer's aligned pass, is the card");
+  test_support::check(
+      fires("Target Circle Mastercard", "cards@targetcredit.tdbank.com", false) == 1,
+      "the same name with the issuer's DMARC failed still claims the network");
+  test_support::check(fires("Foo Mastercard", "cards@foocards.example", true) == 1,
+      "a trailing network from a non-issuer still claims it, aligned or not");
+  test_support::check(fires("Mastercard Alerts", "alerts@tdbank.com", true) == 1,
+      "a leading network is a claim even from an issuer");
+  test_support::check(fires("Target Circle", "target-mastercard@targetcredit.tdbank.com", true) == 0,
+      "the issuer's local part names the card the same way its display does");
+
+  // AC #6. The brand as a whole hyphen label of its own aligned domain.
+  test_support::check(fires("Superdry & Co", "news@superdry-plc.example", true) == 0,
+      "Superdry from superdry-plc, aligned, is its own name");
+  test_support::check(fires("Philips Hue", "news@email.philips-hue.example", true) == 0,
+      "Philips Hue from philips-hue, aligned, is its own name");
+  test_support::check(fires("M\xc3\xb6" "bel Jack", "news@moebel-jack.example", true) == 0,
+      "a German umlaut spelled out in the domain (moebel) is still the display's word");
+  test_support::check(fires("Superdry & Co", "news@superdry-plc.example", false) == 1,
+      "the same label from an unaligned signer still condemns");
+  test_support::check(fires("Newsletter", "news@superdry-plc.example", true) == 1,
+      "a label the display does not claim still condemns");
+  test_support::check(fires("PayPal", "service@paypal-plc.example", true) == 1,
+      "a KB brand's cousin stem condemns however it signs");
+  test_support::check(fires("Superdry Secure", "alerts@superdry-secure.example", true) == 1,
+      "a brand plus a phishing keyword condemns however it signs and claims");
+}
+
 // guarded() holds the handle's lock through its catch arms, so a
 // std::system_error thrown by a body (the encoder's threads, a filesystem
 // error) is reported with its message; before, the lock lived inside the try,
@@ -5628,6 +5736,9 @@ int main() {
       "impersonation: a verified reply to our own mail vetoes the condemn",
       test_reply_to_our_own_mail_vetoes_impersonation);
   failures += test_support::run_test(
+      "the milter's sent history rescues a reply to our own mail (TASK-509)",
+      test_milter_reply_to_our_own_mail);
+  failures += test_support::run_test(
       "correction memory folds as bounded offsets (TASK-547)",
       test_correction_memory_is_bounded);
   failures += test_support::run_test(
@@ -5663,6 +5774,9 @@ int main() {
   failures += test_support::run_test(
       "embed capacity guard C ABI (TASK-208)",
       test_embed_capacity_guard_c_abi);
+  failures += test_support::run_test(
+      "co-branded card and own brand in its hyphenated domain (TASK-337)",
+      test_cobrand_card_and_own_brand_domain);
   // Last on purpose: it unloads Metal process-wide. Nothing after it may
   // measure or assert anything about the GPU.
   failures += test_support::run_test(

@@ -55,7 +55,9 @@ driven by two headers:
   argmax) → non-spam marketing to a Marketing folder, so users get a
   Gmail-style "Promotions" split without losing anything to Junk. The spam
   label wins: a spam-labelled message goes to Junk even if its class was
-  marketing.
+  marketing. Candidate mail from an applicant-tracking system (its own
+  header or candidate-mail host, and no `List-Unsubscribe`) stays in the
+  Inbox whatever its class.
 
 Ship `packaging/klar.sieve` as a `sieve_before` script and create the `Junk`
 and `Marketing` mailboxes in the inbox namespace (both auto-subscribed). The
@@ -176,6 +178,7 @@ See `config/example.toml` for a documented production config. Key settings:
 | `ip_blocklist_max_age_days` | `14` | Age past which the loaded list is reported stale |
 | `trusted_relay_cidrs` | `[]` | Relay hops you operate; enables reading the origin from `Received` |
 | `auth_results` | `trust-topmost` | `ignore` drops every `Authentication-Results` before classification; required behind Stalwart (see below) |
+| `record_submissions` | `false` | An authenticated submission (`{auth_authen}` at MAIL FROM) is recorded and accepted, not classified: see "Replies to your own mail" below |
 
 ### Origin-IP reputation (Spamhaus DROP)
 
@@ -246,6 +249,40 @@ The same two fields land in the SQLite event row and in the JSON log line
 (`fired_offsets` is omitted from the log when nothing fired). The events table
 carries `PRAGMA user_version`; an older database is migrated in place on open, so
 upgrading the daemon does not need a manual schema step or a fresh store.
+
+### Replies to your own mail
+
+The milter remembers what your users send, so a reply to their mail and a
+correspondent they write to are recognised. An authenticated submission (the
+MTA hands the SASL login as `{auth_authen}` with MAIL FROM: Postfix in its
+default `milter_mail_macros`, Stalwart on an authenticated session) is not
+classified, stamped or refused; it writes its Message-ID and its recipients to
+the event store, and one row with `action = "record"`. Off by default
+(`record_submissions = true` turns it on), because it stops the milter scoring
+your users' outbound mail (a compromised account's outbound spam is not
+scored while it is on: this milter filters what arrives, and rate limits and
+outbound abuse detection stay the MTA's). The MTA must pass outbound mail through the milter
+for this to see any (Stalwart: `mta-milter.json` `enable = true` rather than
+`is_empty(authenticated_as)`). A message whose client leaves the Message-ID to
+the server reaches the milter without one, so only its recipients are
+recorded; the history is keyed by the envelope sender and the login, so it
+meets an inbound RCPT TO that is the same address (an alias does not).
+
+An inbound message then gets three facts the engine folds:
+
+- a reply whose In-Reply-To, first or last References entry is a Message-ID we
+  recorded (`thread_history`, and with the receiver's `dmarc=pass` a veto on a
+  display-name brand claim). No authentication is needed for the match: the ID
+  is ours and was never published, so a forged In-Reply-To matches nothing;
+- for a single-recipient message, how many times that recipient wrote to the
+  From address (`sender_history`), counted only when the receiver's
+  Authentication-Results say `dmarc=pass`, since the address alone is assertable.
+  With `auth_results = "ignore"` the milter sees none, so on Stalwart only the
+  Message-ID route applies.
+
+Retention: `sent_message_ids` and `sent_recipients` keep 365 days, pruned on
+every recorded submission, so they hold one year of the server's own outbound
+mail: about 100 bytes a message and one row per (sender, recipient) pair.
 
 ### Verifying a deployment is live (GTUBE)
 

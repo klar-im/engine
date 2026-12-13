@@ -4,6 +4,7 @@
 #include <string>
 
 #include "../../engine/spam_engine_c_api.h"  // spam_engine_profile_t, the handle
+#include "sent_history.h"
 
 namespace klar {
 
@@ -81,7 +82,8 @@ public:
                                    bool connect_ip_blocked,
                                    bool header_ip_blocked,
                                    spam_engine_profile_t profile,
-                                   CorrectionMemory corrections = {});
+                                   CorrectionMemory corrections = {},
+                                   SentHistory sent = {});
     std::string loaded_model_version() const;
     uint64_t generation() const;
     bool is_loaded() const;

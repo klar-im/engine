@@ -114,6 +114,14 @@ health_listen = "127.0.0.1:8892"
 # SQLite database for decision audit trail.
 event_store_path = "/var/lib/klar/events.sqlite3"
 
+# Remember what your users send, so a reply to their mail and a correspondent
+# they write to are recognised (README: "Replies to your own mail"). An
+# authenticated submission ({auth_authen} at MAIL FROM) is then recorded and
+# accepted, never scored, stamped or refused, so turning this on stops the
+# milter filtering your users' outbound mail. Needs the MTA to pass outbound
+# mail through the milter.
+# record_submissions = false
+
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------

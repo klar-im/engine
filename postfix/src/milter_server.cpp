@@ -187,12 +187,18 @@ static sfsistat xxfi_envfrom(SMFICTX* ctx, char** argv) {
     session->from_header_name.clear();
     session->from_header_email.clear();
     session->message_id_header.clear();
+    session->last_reference.clear();
     session->truncated = false;
     session->buffered_bytes = 0;
     session->bypass_due_overload = false;
     session->queue_id.clear();
     session->started = std::chrono::steady_clock::now();
     session->drop_auth_results = ignores_auth_results(*std::atomic_load(&g_cfg));
+    // An authenticated submission (TASK-509). Both MTAs send the SASL login as
+    // {auth_authen} with MAIL FROM: Postfix in its default milter_mail_macros,
+    // Stalwart on an authenticated session. Unset for inbound mail.
+    const char* login = smfi_getsymval(ctx, const_cast<char*>("{auth_authen}"));
+    session->auth_login = login ? login : "";
 
     return SMFIS_CONTINUE;
 }
@@ -234,6 +240,8 @@ static sfsistat xxfi_header(SMFICTX* ctx, char* headerf, char* headerv) {
         parse_from_header(headerv, session->from_header_name, session->from_header_email);
     } else if (strcasecmp(headerf, "Message-ID") == 0) {
         session->message_id_header = headerv;
+    } else if (strcasecmp(headerf, "References") == 0 && headerv) {
+        session->last_reference = last_reference(headerv);
     }
 
     return SMFIS_CONTINUE;
@@ -297,6 +305,48 @@ static sfsistat xxfi_eom(SMFICTX* ctx) {
     // Snapshot config for this message
     auto cfg = std::atomic_load(&g_cfg);
 
+    // Our own user's outbound mail (TASK-509): remember its Message-ID and who
+    // it went to, so a reply to it and a later message from those people are
+    // recognised. Not classified and not stamped: no verdict is wanted on mail
+    // a user wrote, and an outbound header would leave the server. One event
+    // with action=record, so the store shows the recording happened.
+    if (cfg->record_submissions && !session->auth_login.empty()) {
+        std::vector<std::string> rcpts;
+        for (const auto& r : session->rcpt_to) rcpts.push_back(to_lower(r));
+        const std::string ts = now_rfc3339();
+        // Keyed by the envelope sender, which is the address an inbound reply's
+        // RCPT TO names, and by the login too when it differs (a login that is
+        // not an address meets nothing inbound, so it costs nothing either).
+        const std::string id = normalize_message_id(session->message_id_header);
+        const std::string envelope = to_lower(session->mail_from);
+        const std::string login = to_lower(session->auth_login);
+        std::vector<std::string> keys = {envelope};
+        if (login != envelope) keys.push_back(login);
+        const bool recorded = g_store->record_sent(id, keys, rcpts, ts);
+        DecisionEvent rec;
+        rec.ts             = ts;
+        rec.event_id       = generate_uuid();
+        rec.queue_id       = session->queue_id;
+        rec.mail_from      = truncate_header_value(session->mail_from, 1024);
+        rec.rcpt_count     = static_cast<int>(session->rcpt_to.size());
+        rec.bytes_seen     = static_cast<int64_t>(session->buffered_bytes);
+        rec.truncated      = session->truncated;
+        rec.model_version  = g_runtime->loaded_model_version();
+        rec.label          = "";
+        rec.action         = "record";
+        rec.status         = recorded ? "ok" : "error";
+        rec.error_code     = recorded ? "E_NONE" : "E_EVENT_STORE";
+        rec.message_id_header = truncate_header_value(session->message_id_header, 1024);
+        rec.policy_reason  = "submission";
+        rec.from_email     = to_lower(truncate_header_value(session->from_header_email, 320));
+        g_store->record(rec);
+        std::cerr << event_to_json(rec) << std::endl;
+        g_state->submissions_recorded.fetch_add(1, std::memory_order_relaxed);
+        if (!recorded) g_state->errors_total.fetch_add(1, std::memory_order_relaxed);
+        release_session_bytes(session, g_state);
+        return SMFIS_ACCEPT;
+    }
+
     // Classify
     // Resolve the origin against the DROP list here, at the layer that owns the
     // connection, and hand the engine the answer (TASK-113/387). Behind a
@@ -337,11 +387,32 @@ static sfsistat xxfi_eom(SMFICTX* ctx) {
         corrections = lookup_corrections(cfg->event_store_path, session->rcpt_to.front(), from_email);
     }
 #endif
+    // What this server sent (TASK-509): the engine's own header parse names the
+    // parent; the receiver's dmarc=pass is read only when there is a send count
+    // to give, and from the same bytes the engine sees (with auth_results =
+    // "ignore" they carry no Authentication-Results, so it reads 0).
+    // Only where submissions are recorded: elsewhere the tables are empty and
+    // the extra header parse would buy nothing.
+    SentHistory sent;
+    if (cfg->record_submissions) {
+        spam_engine_thread_features_t thread{};
+        spam_engine_extract_thread_features(session->raw_rfc822.data(),
+                                            session->raw_rfc822.size(), &thread);
+        sent = sent_history_for(
+            *g_store, {thread.in_reply_to, thread.first_reference, session->last_reference},
+            session->rcpt_to, from_email,
+            [&] {
+                spam_engine_auth_features_t auth{};
+                spam_engine_extract_auth_features(session->raw_rfc822.data(),
+                                                  session->raw_rfc822.size(), &auth);
+                return auth.dmarc_pass != 0;
+            });
+    }
     ClassifyResult cr = g_runtime->classify_rfc822(
         session->raw_rfc822,
         session->from_header_name,
         session->mail_from,
-        connect_ip_blocked, header_ip_blocked, eff.engine_profile, corrections);
+        connect_ip_blocked, header_ip_blocked, eff.engine_profile, corrections, sent);
 
     // Evaluate policy
     PolicyResult pr = evaluate_policy(
@@ -538,6 +609,10 @@ std::string generate_metrics(const ServerState& state, const ModelRuntime& runti
        << "klar_decisions{action=\"tag\"} " << state.decisions_tag.load(std::memory_order_relaxed) << "\n"
        << "klar_decisions{action=\"reject\"} " << state.decisions_reject.load(std::memory_order_relaxed) << "\n"
        << "klar_decisions{action=\"bypass\"} " << state.decisions_bypass.load(std::memory_order_relaxed) << "\n";
+
+    os << "# HELP klar_submissions_recorded_total Authenticated submissions recorded, not classified\n"
+       << "# TYPE klar_submissions_recorded_total counter\n"
+       << "klar_submissions_recorded_total " << state.submissions_recorded.load(std::memory_order_relaxed) << "\n";
 
     os << "# HELP klar_errors_total Total errors encountered\n"
        << "# TYPE klar_errors_total counter\n"

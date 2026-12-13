@@ -1,6 +1,7 @@
 #pragma once
 #include <mutex>
 #include <string>
+#include <vector>
 
 struct sqlite3;
 
@@ -21,7 +22,7 @@ struct DecisionEvent {
     std::string action;          // "tag", "reject", "bypass"
     double latency_ms = 0;
     std::string status;          // "ok" or "error"
-    std::string error_code;      // "E_NONE", "E_ENGINE_LOAD", etc.
+    std::string error_code;      // "E_NONE", "E_ENGINE_LOAD", "E_EVENT_STORE" (a submission not recorded), etc.
     std::string message_id_header;
     std::string event_id;        // UUIDv4
     std::string policy_reason;   // "ml", "structural", "allowlist_sender", etc.
@@ -52,6 +53,21 @@ public:
     bool open(const std::string& path);
     bool record(const DecisionEvent& event);
     bool record_feedback(const FeedbackEvent& fb);
+    // What this server sent (TASK-509): one authenticated submission's
+    // Message-ID (normalized, sent_history.h) and its recipients, counted per
+    // (sender login, recipient), both lowercased by the caller. Rows older than
+    // kSentRetentionDays go on the same write, so the tables are bounded by a
+    // year of the server's own outbound mail.
+    // `senders` are the keys of one submission (envelope sender and login) and
+    // are written in one transaction, so a failure leaves no partial record.
+    bool record_sent(const std::string& message_id, const std::vector<std::string>& senders,
+                     const std::vector<std::string>& rcpts, const std::string& ts);
+    bool record_sent(const std::string& message_id, const std::string& sender,
+                     const std::vector<std::string>& rcpts, const std::string& ts) {
+        return record_sent(message_id, std::vector<std::string>{sender}, rcpts, ts);
+    }
+    bool has_sent_message_id(const std::string& message_id);
+    int sent_count(const std::string& sender, const std::string& rcpt);
     void close();
     bool is_open() const;
 

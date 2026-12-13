@@ -69,6 +69,7 @@ set(COMMON_SOURCES
     src/origin_ip_blocklist.cpp
     src/policy.cpp
     src/event_store.cpp
+    src/sent_history.cpp
     src/health_server.cpp
 )
 
@@ -139,6 +140,7 @@ if(EXISTS "${CMAKE_SOURCE_DIR}/tests/event_store_tests.cpp")
     add_executable(event_store_tests
         tests/event_store_tests.cpp
         src/event_store.cpp
+        src/sent_history.cpp
     )
     target_include_directories(event_store_tests PRIVATE src ${SQLITE3_INCLUDE_DIRS})
     target_link_directories(event_store_tests PRIVATE ${SQLITE3_LIBRARY_DIRS})

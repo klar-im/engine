@@ -2666,7 +2666,8 @@ bool is_phishy_combosquat(const std::string& org_domain) {
 enum class CousinScope : std::uint8_t { Sender, Link, MultiField };
 brand_names::BrandMatch brand_cousin(const std::string& domain, CousinScope scope,
                                      const std::vector<std::string>& claimed_brands,
-                                     bool corroborated) {
+                                     bool corroborated, bool own_host = false,
+                                     bool own_brand_labels = false) {
   brand_names::BrandMatch m;
   // One edit from a brand the sender CLAIMS. Cheap: scans only the claimed brands.
   auto const claimed_typosquat = [&] {
@@ -2685,7 +2686,18 @@ brand_names::BrandMatch brand_cousin(const std::string& domain, CousinScope scop
   switch (scope) {
     case CousinScope::Sender:
       // is_lookalike_domain already covers the homoglyph case (so no separate is_homoglyph_domain).
-      m.tier1 = brand_names::is_lookalike_domain(domain) || is_phishy_combosquat(domain) ||
+      // `own_host`: a platform's own sending host the edge did not fail is the
+      // platform's, never its look-alike: teamtailor-mail.com, the host Teamtailor sends
+      // every employer's candidate mail from, tokenizes to the distinctive brand plus
+      // "mail" and was condemned at 1.00 on all five of the founder's Teamtailor mails
+      // (TASK-562). Only the listed hosts (brand_kb::is_sending_host), never every
+      // canonical domain: an AR-less notif-moncompte-laposte.info keeps this condemn.
+      // `own_brand_labels`: the caller proved the hyphen labels that make this
+      // a combosquat are the sender's own brand (see its comment), so only the
+      // homoglyph half of is_lookalike_domain still applies.
+      m.tier1 = (!own_host && (own_brand_labels ? brand_names::is_homoglyph_domain(domain)
+                                                : brand_names::is_lookalike_domain(domain))) ||
+                is_phishy_combosquat(domain) ||
                 brand_kb::is_idn_lookalike_kb(domain) || claimed_typosquat();
       m.tier2 = brand_kb::is_tld_swap_kb(domain) || (!m.tier1 && unclaimed_typosquat());
       break;
@@ -3196,10 +3208,15 @@ ExtractedAuthFeatures extract_auth_features_from_message(GMimeMessage* message) 
   // precision, and both are always read: a plain Tier-1 display no longer
   // condemns by itself (TASK-510), so the local part may carry the perturbed or
   // KB-keyed claim that does ("Nadia Hilton" <paypa1@...>).
-  const brand_names::BrandMatch bm =
-      brand_names::display_impersonates_brand(from_display_name, sender_identity);
-  const brand_names::BrandMatch lp =
-      brand_names::display_impersonates_brand(from_local_part, sender_identity);
+  // A card issuer on its own aligned pass names the co-branded card it mails
+  // about ("Target Circle Mastercard" from tdbank.com, TASK-337), and the
+  // network in that name is the card, not a claim (brand_names::is_card_network).
+  const bool verified_card_issuer =
+      edge_pass && identity_aligned && brand_names::is_card_issuer_domain(sender_identity);
+  const brand_names::BrandMatch bm = brand_names::display_impersonates_brand(
+      from_display_name, sender_identity, verified_card_issuer);
+  const brand_names::BrandMatch lp = brand_names::display_impersonates_brand(
+      from_local_part, sender_identity, verified_card_issuer);
   // Multi-word brand written as separate tokens ("La Poste", "Deutsche Bank") in the
   // display name or a dotted/hyphenated local part, which the single-token matcher
   // can't see. Curated KB + Tranco-distinctive, same ownership exemption (TASK-214).
@@ -3288,8 +3305,52 @@ ExtractedAuthFeatures extract_auth_features_from_message(GMimeMessage* message) 
   // Cousin / look-alike SENDING domain, folded into the same tier policy as a display claim so the
   // verdict has one form: Tier-1 (morph/combosquat) condemns standalone, Tier-2 (tld-swap /
   // unclaimed typosquat) needs corroboration. The per-scope policy lives in brand_cousin.
-  brand_names::BrandMatch cousin =
-      brand_cousin(sender_identity, CousinScope::Sender, claimed_brands, corroborated);
+  // The sender's own brand inside its own hyphenated domain (TASK-337 AC #6):
+  // "Superdry & Co" from superdry-plc.com, "Philips Hue" from philips-hue.com,
+  // "Bärbel Drexel" from baerbel-drexel.de. The bare combosquat (a distinctive
+  // brand as one hyphen label) condemned all of them at 0.99: 387 of 437 fires
+  // on the Fred and Mia opt-in panels on 2026-10-27. It is the brand's own
+  // name when the sender proves it owns the domain (an aligned pass, a signer
+  // that is not a throwaway) and its display claims every such label. Not for
+  // a KB brand, whose own domains the KB knows: "PayPal" from paypal-secure.com
+  // is a cousin however it signs. The homoglyph and keyword combosquats keep
+  // condemning (brand_cousin), so does an unclaimed or unaligned label.
+  //
+  // The residual, accepted with AC #6: alignment proves the sender owns the
+  // DOMAIN, not that the domain is the brand's, and an attacker gets it free on
+  // a domain they register. "Superdry Outlet" from an aligned superdry-outlet
+  // lure is no longer condemned by this check, as a claim of a brand the KB
+  // does not key from an aligned domain has not been on the display path since
+  // TASK-510. Keying the brand in the KB closes it; a keyword stem
+  // (superdry-secure) still condemns through is_phishy_combosquat.
+  auto const own_brand_labels = [&] {
+    if (!edge_pass || !identity_aligned || out.signer_throwaway) { return false;
+}
+    const std::vector<std::string> labels =
+        brand_names::combosquat_labels(brand_names::domain_stem(sender_identity));
+    if (labels.empty()) { return false;
+}
+    std::set<std::string> display;
+    for (const brand_names::DisplayToken& t : brand_names::tokenize_display(from_display_name)) {
+      display.insert(t.plain);
+    }
+    return std::all_of(labels.begin(), labels.end(), [&](const std::string& tok) {
+      // A domain spells an umlaut the German way ("moebel" for the display's
+      // "Möbel", which the tokenizer folds to "mobel").
+      std::string umlaut = tok;
+      for (const char* digraph : {"ae", "oe", "ue"}) {
+        for (std::size_t p = umlaut.find(digraph); p != std::string::npos;
+             p = umlaut.find(digraph)) {
+          umlaut.erase(p + 1, 1);
+        }
+      }
+      return (display.count(tok) || display.count(umlaut)) && !brand_kb::brand_has_auth_set(tok);
+    });
+  };
+  brand_names::BrandMatch cousin = brand_cousin(
+      sender_identity, CousinScope::Sender, claimed_brands, corroborated,
+      brand_kb::is_sending_host(sender_identity) && dmarc != brand_kb::DmarcVerdict::Fail,
+      own_brand_labels());
   // Reply-To pointing at a brand look-alike (BEC reply-hijack, TASK-237 AC#2): a cloned-template
   // phish often has a clean From but a brand-cousin Reply-To. MultiField scope = the strict morph
   // subset (a legit differing Reply-To -- an ESP, a personal webmail -- is not a morph).

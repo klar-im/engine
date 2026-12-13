@@ -32,6 +32,15 @@ inline bool is_canonical_domain(const std::string& org_domain) {
   return std::binary_search(kKbCanonicalHashes, kKbCanonicalHashes + kKbCanonicalHashesCount, h);
 }
 
+// The full org-domain is a platform's own host that sends for its customers
+// (teamtailor-mail.com; SENDING_HOSTS in gen_brand_kb.py says why it is not canonical).
+inline bool is_sending_host(const std::string& org_domain) {
+  if (org_domain.empty()) { return false;
+}
+  const std::uint64_t h = fnv1a_lower(org_domain);
+  return std::binary_search(kKbSendingHostHashes, kKbSendingHostHashes + kKbSendingHostHashesCount, h);
+}
+
 // Claimed-vs-authenticated lookup (TASK-232 AC#2, doc-12 north star). The pairs
 // (brand-name hash, authenticated-domain hash) are emitted sorted by gen_brand_kb.py
 // from the curated seed + the auto-resolved set (brand_authdomains.json, AC#1), keyed

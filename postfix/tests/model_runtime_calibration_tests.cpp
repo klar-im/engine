@@ -147,6 +147,14 @@ int main() {
                           SPAM_ENGINE_PROFILE_STANDARD, klar::CorrectionMemory{2, -1});
   check(g_caller.corrected_sender == 2 && g_caller.corrected_domain == -1,
         "correction memory reaches caller_state unswapped");
+
+  // What this server sent reaches the fold in the three Phase-2 slots (TASK-509).
+  runtime.classify_rfc822("Subject: c\r\n\r\nbody", "S", "s@example.test", false, false,
+                          SPAM_ENGINE_PROFILE_STANDARD, klar::CorrectionMemory{},
+                          klar::SentHistory{1, 1, 3});
+  check(g_caller.phase2_match == 1 && g_caller.replied_to_own_sent == 1 &&
+            g_caller.exact_send_count == 3 && g_caller.domain_send_count == 0,
+        "sent history reaches caller_state, each fact in its own slot");
   check(std::abs(result.spam - 0.80f) < 1e-6f,
         "spam reports the ensemble spam side, not the pre-blend neural score");
   check(std::abs(result.regular - 0.20f) < 1e-6f &&

@@ -326,6 +326,7 @@ static void apply_root(const TomlTable& root, Config& cfg) {
 
     set_string(root, "event_store_path", cfg.event_store_path);
     set_bool(root, "correction_memory", cfg.correction_memory);
+    set_bool(root, "record_submissions", cfg.record_submissions);
 }
 
 static DomainPolicy parse_domain_policy(const TomlTable& t) {

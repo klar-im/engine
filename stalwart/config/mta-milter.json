@@ -3,7 +3,7 @@
   "hostname": "127.0.0.1",
   "port": 8891,
   "stages": { "data": true },
-  "enable": { "match": {}, "else": "is_empty(authenticated_as)" },
+  "enable": { "match": {}, "else": "true" },
   "tempFailOnError": false,
   "useTls": false,
   "allowInvalidCerts": false,

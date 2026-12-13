@@ -7,6 +7,7 @@
 // OLD code and require it to keep working.
 
 #include "event_store.h"
+#include "sent_history.h"
 
 #include <sqlite3.h>
 
@@ -14,6 +15,7 @@
 #include <cstdio>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 int g_fail = 0, g_checks = 0;
@@ -283,6 +285,84 @@ int main() {
   const std::string json_plain = klar::event_to_json(sample_event("j2", "", "ml"));
   check(json_plain.find("fired_offsets") == std::string::npos,
         "no offset fired -> the key is omitted, the common line stays terse");
+
+  // 6. What this server sent (TASK-509), read back for an inbound reply.
+  //    Model-free: the engine's header parse is not needed to prove the lookup.
+  {
+    const std::string sent_db = "/tmp/klar_event_store_sent.sqlite3";
+    std::remove(sent_db.c_str());
+    klar::EventStore store;
+    check(store.open(sent_db), "a fresh store opens with the sent tables");
+    const std::string now = klar::now_rfc3339();
+    check(store.record_sent(klar::normalize_message_id(" <abc.123@example.com> "), "user@example.com",
+                            {"pat@correspondent.example", "team@other.example"}, now),
+          "an authenticated submission is recorded");
+    store.record_sent("def.456@example.com", "user@example.com", {"pat@correspondent.example"}, now);
+    check(store.has_sent_message_id("abc.123@example.com"), "its Message-ID is held, normalized");
+    check(store.sent_count("user@example.com", "pat@correspondent.example") == 2,
+          "two messages to one address count twice");
+    check(store.sent_count("user@example.com", "nobody@else.example") == 0,
+          "an address never written to counts zero");
+
+    const auto yes = [] { return true; };
+    const auto no = [] { return false; };
+    const std::vector<std::string> me = {"User@example.com"};
+
+    const std::string pat = "pat@correspondent.example";
+    const auto reply = klar::sent_history_for(store, {"<abc.123@example.com>", ""}, me, pat, yes);
+    check(reply.phase2_match == 1 && reply.replied_to_own_sent == 1,
+          "a reply naming our Message-ID, from an authenticated correspondent, is a reply to our own mail");
+    check(reply.exact_send_count == 2, "and the send count rides on the same verdict");
+
+    // THE SPOOF: every recipient knows the Message-ID, so the ID alone proves nothing.
+    const auto spoofed = klar::sent_history_for(store, {"<abc.123@example.com>", ""}, me, pat, no);
+    check(spoofed.phase2_match == 0 && spoofed.replied_to_own_sent == 0 && spoofed.exact_send_count == 0,
+          "the right Message-ID without dmarc=pass earns nothing");
+    const auto stranger = klar::sent_history_for(store, {"<abc.123@example.com>", ""}, me,
+                                                 "stranger@elsewhere.example", yes);
+    check(stranger.replied_to_own_sent == 0,
+          "the right Message-ID from an address we never wrote to earns nothing, even with dmarc=pass");
+
+    const auto by_reference = klar::sent_history_for(store, {"", "<def.456@example.com>"}, me, pat, yes);
+    check(by_reference.replied_to_own_sent == 1, "the first References entry counts too");
+    // Someone else started the thread; the direct parent, last in References, is ours.
+    const std::string refs = "<root@outside.example> <def.456@example.com>";
+    check(klar::last_reference(refs) == "<def.456@example.com>", "the direct parent is the last reference");
+    const auto by_parent = klar::sent_history_for(store, {"", "<root@outside.example>",
+                                                         klar::last_reference(refs)}, me, pat, yes);
+    check(by_parent.replied_to_own_sent == 1, "a reply whose direct parent we sent matches");
+
+    // THE FORGERY: an In-Reply-To naming an ID this server never sent earns
+    // nothing here; only thread_headers, which the engine already caps.
+    const auto forged = klar::sent_history_for(store, {"<made.up@example.com>", "<also.made.up@x>"}, me,
+                                               "pat@correspondent.example", no);
+    check(forged.phase2_match == 0 && forged.replied_to_own_sent == 0 && forged.exact_send_count == 0,
+          "a forged In-Reply-To earns nothing beyond thread_headers");
+
+    const auto verified = klar::sent_history_for(store, {}, me, "Pat@Correspondent.example", yes);
+    check(verified.exact_send_count == 2 && verified.replied_to_own_sent == 0,
+          "with dmarc=pass the count is the recipient's own, case-insensitive");
+
+    bool asked = false;
+    const auto multi = klar::sent_history_for(store, {}, {"user@example.com", "other@example.com"},
+                                              "pat@correspondent.example", [&] { asked = true; return true; });
+    check(multi.exact_send_count == 0 && !asked,
+          "a multi-recipient message reads no one mailbox's history, and parses nothing for it");
+
+    // An envelope sender and a login that differ are one submission, one write.
+    check(store.record_sent("two.keys@example.com", std::vector<std::string>{"alias@example.com", "login"},
+                            {"kim@friend.example"}, now) &&
+              store.sent_count("alias@example.com", "kim@friend.example") == 1 &&
+              store.sent_count("login", "kim@friend.example") == 1,
+          "both keys of one submission are recorded by one call");
+
+    // The retention bound: a row older than a year goes on the next write.
+    store.record_sent("old@example.com", "user@example.com", {"old@friend.example"}, "2020-01-01T00:00:00.000Z");
+    check(!store.has_sent_message_id("old@example.com") &&
+              store.sent_count("user@example.com", "old@friend.example") == 0,
+          "rows past the retention window are pruned on write");
+    check(store.has_sent_message_id("abc.123@example.com"), "and recent ones stay");
+  }
 
   std::printf("\n%d checks, %d failures\n", g_checks, g_fail);
   return g_fail == 0 ? 0 : 1;

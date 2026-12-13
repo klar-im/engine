@@ -21,9 +21,15 @@ struct SessionContext {
     std::vector<std::string> rcpt_to;
     std::string raw_rfc822;
     std::string message_id_header;
+    // The last <id> of References, the direct parent: the engine's parse gives
+    // only the first (TASK-509 reads both).
+    std::string last_reference;
     // cfg.auth_results == "ignore", latched per message in xxfi_envfrom so a
     // SIGHUP mid-message cannot strip half the headers and keep the other half.
     bool drop_auth_results = false;
+    // The SASL login ({auth_authen}) when this transaction is an authenticated
+    // submission, empty for inbound mail (TASK-509).
+    std::string auth_login;
     bool truncated = false;
     uint64_t buffered_bytes = 0;
     bool bypass_due_overload = false;

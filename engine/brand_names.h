@@ -88,6 +88,14 @@ inline bool is_short_brand(const std::string& t) {
 // Lowe) and all four are heavily phished (untroubled 2026-06..09: kroger 545,
 // marriott 22, plus the loyalty-lure family of log #63 part 21), which is
 // exactly the dual this list exists for.
+//
+// So, before keying a brand in the KB, ask whether it is also somebody's name;
+// if it is, it belongs here with its loyalty vocabulary in is_product_line_of,
+// not on the bare Tier-1 path. The report that found hilton was a reply to the
+// founder's own mail (adjudication case 29), @nha: "the email from ahilton ...
+// to ahilton. I mean there is a lack of critical thinking here: this was his
+// own email? what? Can we distinguish the user own email?" (a verified reply to
+// our own mail is now a veto on the flag, engine/CLAUDE.md, 2026-09-24).
 inline bool is_ambiguous_brand(const std::string& t) {
   static const char* const kAmbiguous[] = {"boulanger", "hilton", "kroger",
                                            "lowes", "marriott", "norton"};
@@ -783,20 +791,13 @@ inline bool is_homoglyph_domain(const std::string& org_domain) {
   return folded != sld && is_distinctive_brand(folded);
 }
 
-// Cousin / look-alike SENDING DOMAIN detection (TASK-214 AC#3): the From org-domain is
-// a homoglyph OR a combosquat of a DISTINCTIVE (Tier-1) brand. Combosquat ("paypal-
-// secure", "account-paypal-login") is bundled in here for the FROM only: it is the
-// sender's own domain, a far stronger signal than a body link, and is gated downstream
-// by reputable_aligned. The multi-field paths use is_homoglyph_domain instead, because
-// combosquat over Reply-To / body URLs false-fires on legit ESP and notification infra
-// (hubspotemail-na2.net, notif-laposte.info) that legit mail routinely references.
-inline bool is_lookalike_domain(const std::string& from_org_domain) {
-  if (is_homoglyph_domain(from_org_domain)) { return true;
-}
-  const std::string sld = domain_stem(from_org_domain);
-  // Combosquat: a hyphen-delimited token is a distinctive brand, but the whole stem
-  // is not itself a brand. The generic guard keeps a legit hyphenated name
-  // (france-telecom, partners-llc) from firing.
+// The hyphen labels of a sending stem that make it a combosquat: each one a
+// distinctive brand while the whole stem is not itself a brand. The generic
+// guard keeps a legit hyphenated name (france-telecom, partners-llc) from
+// firing. One definition, read by is_lookalike_domain and by the caller that
+// exempts a sender's own brand labels (TASK-337), so the two cannot drift.
+inline std::vector<std::string> combosquat_labels(const std::string& sld) {
+  std::vector<std::string> labels;
   if (sld.size() >= 4 && sld.find('-') != std::string::npos && brand_tier(sld) == 0) {
     std::size_t start = 0;
     while (start <= sld.size()) {
@@ -816,14 +817,52 @@ inline bool is_lookalike_domain(const std::string& from_org_domain) {
       // almost always false, while is_ambiguous_brand is a linear scan of six
       // string compares. Order matters here because this runs per hyphen
       // segment of every domain scanned.
-      if (len >= 4 && is_distinctive_brand(tok) && !is_ambiguous_brand(tok)) { return true;
-}
+      if (len >= 4 && is_distinctive_brand(tok) && !is_ambiguous_brand(tok)) {
+        labels.push_back(tok);
+      }
       if (dash == std::string::npos) { break;
 }
       start = dash + 1;
     }
   }
-  return false;
+  return labels;
+}
+
+// Cousin / look-alike SENDING DOMAIN detection (TASK-214 AC#3): the From org-domain is
+// a homoglyph OR a combosquat of a DISTINCTIVE (Tier-1) brand. Combosquat ("paypal-
+// secure", "account-paypal-login") is bundled in here for the FROM only: it is the
+// sender's own domain, a far stronger signal than a body link, and is gated downstream
+// by reputable_aligned. The multi-field paths use is_homoglyph_domain instead, because
+// combosquat over Reply-To / body URLs false-fires on legit ESP and notification infra
+// (hubspotemail-na2.net, notif-laposte.info) that legit mail routinely references.
+inline bool is_lookalike_domain(const std::string& from_org_domain) {
+  return is_homoglyph_domain(from_org_domain) ||
+         !combosquat_labels(domain_stem(from_org_domain)).empty();
+}
+
+// Card networks, which a co-branded card's own name carries after the brand
+// that owns the card: "Target Circle Mastercard", "Delta SkyMiles Amex", "Carte
+// Visa Premier" (TASK-337). There the network is a product word of the card,
+// not a claim of the network, so it is skipped once the co-brand is VERIFIED
+// (the caller's `verified_card_issuer`, below). A leading network token
+// ("Mastercard Security Team", "Visa Application Center") is still a claim.
+inline bool is_card_network(const std::string& t) {
+  return t == "visa" || t == "mastercard" || t == "amex" || t == "discover";
+}
+
+// Registrable domains of banks that issue co-branded cards and mail their
+// cardholders under the card's name. tdbank.com is the real row (Target Circle
+// Mastercard, user report 3114db03); the others are the largest US co-brand
+// issuers. A domain belongs here only if a stranger cannot send as it, which
+// the caller's DMARC-aligned pass is what proves: the list says who may name a
+// network in a card's name, the auth says the mail is theirs.
+inline bool is_card_issuer_domain(const std::string& org_domain) {
+  static const char* const kIssuers[] = {
+      "tdbank.com", "chase.com", "citi.com", "capitalone.com",
+      "synchrony.com", "barclaycardus.com", "wellsfargo.com", "usbank.com",
+  };
+  return std::any_of(std::begin(kIssuers), std::end(kIssuers),
+                     [&](const char* d) { return org_domain == d; });
 }
 
 // Match the From DISPLAY NAME against the tiered brand set. Tier-1 (distinctive)
@@ -833,8 +872,12 @@ inline bool is_lookalike_domain(const std::string& from_org_domain) {
 // not. The From org-domain's own brand is exempt: a brand string the sending
 // domain stem STARTS WITH ("societe" under societegenerale.fr) is a look-alike
 // domain (a different signal), not a display-name spoof (TASK-214, TASK-230, doc-12).
+// `verified_card_issuer`: the caller has proven the sender is a card issuer
+// (is_card_issuer_domain) on a DMARC-aligned pass, so a card network after
+// another word is the card's product name (is_card_network).
 inline BrandMatch display_impersonates_brand(const std::string& display_name,
-                                             const std::string& from_org_domain) {
+                                             const std::string& from_org_domain,
+                                             bool verified_card_issuer = false) {
   BrandMatch m;
   if (display_name.empty() || from_org_domain.empty()) { return m;
 }
@@ -949,8 +992,16 @@ inline BrandMatch display_impersonates_brand(const std::string& display_name,
   std::string tier1_brand;
   std::string tier2_brand;
   std::string ambiguous_brand;
-  for (const DisplayToken& t : tokens) {
+  for (std::size_t i = 0; i < tokens.size(); ++i) {
+    const DisplayToken& t = tokens[i];
     if (token_owned(t)) { continue;              // an owned look-alike token is a different signal
+}
+    // A verified issuer's "Target Circle Mastercard": the network names the
+    // card of the word before it, so it is neither a claim nor a leftover.
+    // Position alone is not a relationship ("Foo Mastercard" from a throwaway
+    // still claims): the issuer proof is the caller's.
+    if (verified_card_issuer && i > 0 && is_card_network(t.plain) &&
+        !is_role_word(tokens[i - 1].plain)) { continue;
 }
     const Match mt = match_brand(t);
     if (mt.tier == 1 && !mt.perturbed && is_ambiguous_brand(t.plain)) {

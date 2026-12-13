@@ -232,6 +232,10 @@ inline constexpr std::uint64_t kKbJoinedSldHashes[] = {
     0x06d69fac2dd87ea4ULL, 0x2157083240dfa045ULL, 0x27148533f179f7bcULL, 0x5143e4f7c8c59754ULL, 0x57c3d9355c64d7cbULL, 0x5a7e154a205f9d1cULL,
     0x63045cf8d1c6dd6dULL, 0x72e6afe320c0416dULL, 0x7fc4b4dc431f7f7eULL, 0xa6cc16023d43db3bULL, 0xea5f10ca67f54754ULL,
 };
+inline constexpr std::size_t kKbSendingHostHashesCount = 1;
+inline constexpr std::uint64_t kKbSendingHostHashes[] = {
+    0x4f567c888a41bc3eULL,
+};
 inline constexpr std::size_t kKbBrandSldStringsCount = 178;
 inline constexpr const char* kKbBrandSldStrings[] = {
     "aarp", "acehardware", "adobe", "aexp", "airbnb", "aliexpress",

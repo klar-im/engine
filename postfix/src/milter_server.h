@@ -21,6 +21,9 @@ struct ServerState {
     std::atomic<uint64_t> decisions_reject{0};
     std::atomic<uint64_t> decisions_bypass{0};
     std::atomic<uint64_t> errors_total{0};
+    // Authenticated submissions recorded instead of classified (TASK-509), so a
+    // working recording path is visible apart from the decisions above.
+    std::atomic<uint64_t> submissions_recorded{0};
     // Messages whose connecting IP was DROP-listed (TASK-113). The only aggregate
     // view of the offset: the decision event records no structural offset at all
     // (TASK-388), so without this a list that loads, stays fresh and never matches
